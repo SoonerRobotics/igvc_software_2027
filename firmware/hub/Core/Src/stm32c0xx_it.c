@@ -22,6 +22,8 @@
 #include "stm32c0xx_it.h"
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "app/hub_can.h"   /* hub_can_hold_tx_recessive() for the NMI and HardFault */
+#include "app/hub_app.h"   /* hub_app_note_fatal() for HardFault (D-030) */
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -70,7 +72,20 @@ extern UART_HandleTypeDef huart1;
 void NMI_Handler(void)
 {
   /* USER CODE BEGIN NonMaskableInt_IRQn 0 */
-
+  /* Clock Security System (D-025): the 8 MHz crystal stopped. The HAL clears
+   * the CSS flag (or this NMI would repeat forever) and calls
+   * HAL_RCC_CSSCallback() in hub_can.c, which holds CAN TX recessive.
+   * The CPU keeps running on HSI48, so we return to the main loop.
+   * Any other NMI source falls through to the endless loop below. */
+  if (__HAL_RCC_GET_IT(RCC_IT_CSS))
+  {
+    HAL_RCC_NMI_IRQHandler();
+    return;
+  }
+  /* Unknown NMI: the CPU is about to stop here forever. Release the CAN bus
+   * first (PB1 HIGH = recessive), so a controller left mid-frame can never
+   * jam the shared bus while the Hub is frozen. Register writes only. */
+  hub_can_hold_tx_recessive();
   /* USER CODE END NonMaskableInt_IRQn 0 */
   /* USER CODE BEGIN NonMaskableInt_IRQn 1 */
    while (1)
@@ -85,7 +100,13 @@ void NMI_Handler(void)
 void HardFault_Handler(void)
 {
   /* USER CODE BEGIN HardFault_IRQn 0 */
-
+  /* A crash (bad pointer, bad instruction...). The loop below never feeds
+   * the watchdog, so the Hub resets in about 1 s (D-030). Before that:
+   * release the CAN bus (PB1 HIGH = recessive, same as the unknown-NMI path)
+   * and leave a marker so the next boot prints "(after HardFault)".
+   * Register writes only: no printf, no HAL calls. */
+  hub_can_hold_tx_recessive();
+  hub_app_note_fatal(HUB_FATAL_HARDFAULT);
   /* USER CODE END HardFault_IRQn 0 */
   while (1)
   {

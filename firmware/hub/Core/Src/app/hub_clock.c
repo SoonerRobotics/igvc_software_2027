@@ -19,15 +19,19 @@
  *     After every regenerate, check that main.c does not call them. If it
  *     does, the silent hang on a dead crystal returns, and MX_FDCAN1_Init
  *     would run twice.
- *  3. A crystal that fails AFTER boot is not detected (the Clock Security
- *     System is a later option).
+ *  3. A crystal that fails AFTER boot is detected by the Clock Security
+ *     System (CSS, D-025): hub_can.c turns it on once CAN is running, and its
+ *     NMI callback calls hub_clock_mark_hse_lost().
  *  4. A dead crystal adds about 100 ms (HSE_STARTUP_TIMEOUT) to boot.
  */
 #include "app/hub_clock.h"
 #include "app/hub_config.h"
 #include "main.h"
 
-static int s_hse_ok;                     /* result of hub_clock_start_hse() */
+/* volatile: hub_clock_mark_hse_lost() changes these inside the NMI. */
+static volatile int      s_hse_ok;       /* 1 = crystal running (boot result, then CSS) */
+static volatile int      s_hse_lost;     /* 1 = crystal stopped after boot */
+static volatile uint32_t s_hse_lost_ms;  /* HAL_GetTick() when it stopped */
 
 void hub_clock_boot(void)
 {
@@ -89,4 +93,21 @@ int hub_clock_start_hse(void)
 int hub_clock_hse_ok(void)
 {
   return s_hse_ok;
+}
+
+void hub_clock_mark_hse_lost(void)
+{
+  /* Runs inside the NMI: only plain variable writes, no HAL calls. */
+  s_hse_lost_ms = HAL_GetTick();
+  s_hse_lost    = 1;
+  s_hse_ok      = 0;
+}
+
+int hub_clock_hse_lost(uint32_t *tick_ms)
+{
+  if (s_hse_lost && (tick_ms != NULL))
+  {
+    *tick_ms = s_hse_lost_ms;
+  }
+  return s_hse_lost;
 }

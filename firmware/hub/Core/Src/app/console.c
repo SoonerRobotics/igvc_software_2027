@@ -48,6 +48,7 @@ static uint8_t              s_line_too_long;            /* user typed past the l
 static uint8_t              s_prev_cr;                  /* last char was '\r' */
 static const console_cmd_t *s_cmds[CONSOLE_MAX_CMDS];
 static uint32_t             s_ncmds;
+static void               (*s_status_hook)(void);       /* extra "status" lines (hub_app), or NULL */
 
 static void cmd_help(int argc, char *argv[]);
 static void cmd_status(int argc, char *argv[]);
@@ -360,15 +361,16 @@ static void run_line(void)
   printf("unknown command '%s', type help\n", argv[0]);
 }
 
-/* Handle one received character: edit the line or run it. */
-static void handle_char(uint8_t c)
+/* Handle one received character: edit the line or run it.
+ * Returns 1 if a command line was finished (Enter), 0 otherwise. */
+static int handle_char(uint8_t c)
 {
   /* Enter can arrive as "\r", "\n" or "\r\n". Treat each as ONE Enter:
    * a '\n' right after a '\r' is the second half of the same Enter. */
   if ((c == '\n') && s_prev_cr)
   {
     s_prev_cr = 0;
-    return;
+    return 0;
   }
   s_prev_cr = (c == '\r');
 
@@ -389,7 +391,7 @@ static void handle_char(uint8_t c)
     s_len = 0;
     s_line_too_long = 0;
     print_prompt();
-    return;
+    return 1;                            /* a line was handled (run or rejected) */
   }
 
   if ((c == '\b') || (c == 0x7F))        /* Backspace (terminals send either) */
@@ -399,7 +401,7 @@ static void handle_char(uint8_t c)
       s_len--;
       printf("\b \b");                   /* back, overwrite with space, back */
     }
-    return;
+    return 0;
   }
 
   if (c == '\t')
@@ -409,7 +411,7 @@ static void handle_char(uint8_t c)
 
   if ((c < 0x20u) || (c > 0x7Eu))        /* ignore other control/non-text bytes */
   {
-    return;
+    return 0;
   }
 
   if (s_len < CONSOLE_LINE_MAX)
@@ -424,6 +426,7 @@ static void handle_char(uint8_t c)
      * gone, so the line can no longer be what the user meant. */
     s_line_too_long = 1;
   }
+  return 0;
 }
 
 void console_poll(void)
@@ -443,12 +446,23 @@ void console_poll(void)
     }
   }
 
-  /* Handle everything received so far; returns as soon as the buffer is empty. */
+  /* Handle what was received so far. Returns as soon as the buffer is empty
+   * OR one command line has been handled (D-030): pasted lines after it stay
+   * in the RX buffer and run on the next passes, one per pass, so the main
+   * loop (and the watchdog feed) gets a turn between slow commands. */
   uint8_t c;
   while (rx_pop(&c))
   {
-    handle_char(c);
+    if (handle_char(c))
+    {
+      break;
+    }
   }
+}
+
+void console_set_status_hook(void (*fn)(void))
+{
+  s_status_hook = fn;
 }
 
 int console_register(const console_cmd_t *cmd)
@@ -513,4 +527,8 @@ static void cmd_status(int argc, char *argv[])
          (unsigned long)s_rx_restarts);
   printf("UART tx: dropped %lu\n", (unsigned long)s_tx_dropped);
   printf("%s\n", hub_clock_hse_ok() ? "crystal OK" : "crystal FAIL (CAN off)");
+  if (s_status_hook != NULL)
+  {
+    s_status_hook();                     /* hub_app: reset cause, watchdog, loop timing */
+  }
 }

@@ -47,8 +47,11 @@ typedef struct
  * "help" and "status", prints the boot banner and the "> " prompt. */
 void console_init(UART_HandleTypeDef *huart);
 
-/* Call every main-loop pass. Never waits: handles the characters already
- * received, echoes them, and runs the command when Enter is pressed. */
+/* Call every main-loop pass. Handles the characters already received and
+ * echoes them. Runs at most ONE command per call (D-030): if several lines
+ * were pasted at once, the rest wait in the receive buffer for the next
+ * pass, so one pass can never run a long chain of slow commands and trip
+ * the watchdog. */
 void console_poll(void);
 
 /* Wait (main loop only) until all buffered printf text has left the UART,
@@ -56,6 +59,11 @@ void console_poll(void);
  * copies into a 512-byte buffer. Call this before a deliberate reset or
  * hang, or the last lines would never be sent. */
 void console_flush(uint32_t timeout_ms);
+
+/* Extra lines for the "status" command: "status" prints its own lines, then
+ * calls fn (if not NULL). Used by hub_app.c to add reset cause, watchdog and
+ * loop timing (D-030). Only one hook; a new call replaces the old one. */
+void console_set_status_hook(void (*fn)(void));
 
 /* Add a command to the menu. Returns 0 on success, -1 if the table is full
  * or the name is already used. */

@@ -22,8 +22,9 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include <stdio.h>
-#include "app/console.h"   /* UART debug console (printf + command menu) */
-#include "app/hub_clock.h" /* boot on HSI48, then try the 8 MHz crystal */
+#include "app/hub_app.h"   /* the Hub application: boot sequence + main-loop pass (D-030) */
+#include "app/hub_clock.h" /* hub_clock_boot(): boot on HSI48 (SysInit below) */
+#include "app/console.h"   /* console_flush() in Error_Handler */
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -47,6 +48,8 @@ FDCAN_HandleTypeDef hfdcan1;
 
 I2C_HandleTypeDef hi2c1;
 
+IWDG_HandleTypeDef hiwdg;
+
 UART_HandleTypeDef huart1;
 
 /* USER CODE BEGIN PV */
@@ -59,6 +62,7 @@ static void MX_GPIO_Init(void);
 static void MX_FDCAN1_Init(void);
 static void MX_I2C1_Init(void);
 static void MX_USART1_UART_Init(void);
+static void MX_IWDG_Init(void);
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
@@ -102,37 +106,24 @@ int main(void)
   MX_GPIO_Init();
   MX_I2C1_Init();
   MX_USART1_UART_Init();
+  MX_IWDG_Init();
   /* USER CODE BEGIN 2 */
-  /* Start the debug console on USART1 (USB-C via CH340C, 115200 8N1).
-   * Later this moves into hub_app_init() (D-022). */
-  console_init(&huart1);
-
-  /* Try the 8 MHz crystal now that the UART can report it. A dead crystal adds
-   * about 100 ms to boot; a crystal failing after boot is not detected (Clock
-   * Security System is a later option). FDCAN runs from the crystal, so it is
-   * only set up if the crystal started; UART and I2C work either way. */
-  if (hub_clock_start_hse())
+  /* Hand the hardware to the Hub application (D-019, D-030). hub_app_init()
+   * runs the whole boot: console, reset cause, crystal check (then
+   * MX_FDCAN1_Init, or PB1 held recessive), CAN, I2C, INA220s.
+   * MX_FDCAN1_Init is "static" (only this file can call it by name), so its
+   * address is passed in. It must stay un-called by generated code: CubeMX
+   * "Do Not Generate Function Call" tick (D-023).
+   * The watchdog (MX_IWDG_Init above) is already running: about 1 s. */
+  static const hub_app_hw_t hw =
   {
-    printf("crystal OK\n");
-    MX_FDCAN1_Init();
-  }
-  else
-  {
-    printf("crystal FAIL - CAN disabled\n");
-
-    /* FDCAN is never set up, so PB1 (FDCAN1_TX, pin 16 -> MAX3051 TXD) would
-     * float. A floating TXD could read as LOW = "dominant" and block the whole
-     * robot CAN bus. Drive it HIGH (recessive = bus idle) as a plain output
-     * (D-024). The level is set first so the pin never glitches LOW when it
-     * becomes an output. GPIOB clock is already on (MX_GPIO_Init). PB0 untouched. */
-    GPIO_InitTypeDef can_tx = {0};
-    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_1, GPIO_PIN_SET);
-    can_tx.Pin   = GPIO_PIN_1;
-    can_tx.Mode  = GPIO_MODE_OUTPUT_PP;
-    can_tx.Pull  = GPIO_NOPULL;
-    can_tx.Speed = GPIO_SPEED_FREQ_LOW;
-    HAL_GPIO_Init(GPIOB, &can_tx);
-  }
+    .huart      = &huart1,
+    .hi2c       = &hi2c1,
+    .hfdcan     = &hfdcan1,
+    .fdcan_init = MX_FDCAN1_Init,
+    .hiwdg      = &hiwdg,   /* if IWDG is turned off in CubeMX, delete this line (hiwdg will no longer exist) */
+  };
+  hub_app_init(&hw);
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -142,7 +133,7 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    console_poll();   /* handle typed characters; never waits */
+    hub_app_run();    /* one pass: console, INA220s, CAN, then feed the watchdog */
   }
   /* USER CODE END 3 */
 }
@@ -161,11 +152,13 @@ void SystemClock_Config(void)
   /** Initializes the RCC Oscillators according to the specified parameters
   * in the RCC_OscInitTypeDef structure.
   */
-  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI|RCC_OSCILLATORTYPE_HSE;
+  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI|RCC_OSCILLATORTYPE_LSI
+                              |RCC_OSCILLATORTYPE_HSE;
   RCC_OscInitStruct.HSEState = RCC_HSE_ON;
   RCC_OscInitStruct.HSIState = RCC_HSI_ON;
   RCC_OscInitStruct.HSIDiv = RCC_HSI_DIV1;
   RCC_OscInitStruct.HSICalibrationValue = RCC_HSICALIBRATION_DEFAULT;
+  RCC_OscInitStruct.LSIState = RCC_LSI_ON;
   if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
   {
     Error_Handler();
@@ -205,7 +198,7 @@ static void MX_FDCAN1_Init(void)
   hfdcan1.Init.ClockDivider = FDCAN_CLOCK_DIV1;
   hfdcan1.Init.FrameFormat = FDCAN_FRAME_CLASSIC;
   hfdcan1.Init.Mode = FDCAN_MODE_NORMAL;
-  hfdcan1.Init.AutoRetransmission = DISABLE;
+  hfdcan1.Init.AutoRetransmission = ENABLE;
   hfdcan1.Init.TransmitPause = DISABLE;
   hfdcan1.Init.ProtocolException = DISABLE;
   hfdcan1.Init.NominalPrescaler = 4;
@@ -216,7 +209,7 @@ static void MX_FDCAN1_Init(void)
   hfdcan1.Init.DataSyncJumpWidth = 1;
   hfdcan1.Init.DataTimeSeg1 = 1;
   hfdcan1.Init.DataTimeSeg2 = 1;
-  hfdcan1.Init.StdFiltersNbr = 0;
+  hfdcan1.Init.StdFiltersNbr = 2;
   hfdcan1.Init.ExtFiltersNbr = 0;
   hfdcan1.Init.TxFifoQueueMode = FDCAN_TX_FIFO_OPERATION;
   if (HAL_FDCAN_Init(&hfdcan1) != HAL_OK)
@@ -274,6 +267,35 @@ static void MX_I2C1_Init(void)
   /* USER CODE BEGIN I2C1_Init 2 */
 
   /* USER CODE END I2C1_Init 2 */
+
+}
+
+/**
+  * @brief IWDG Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_IWDG_Init(void)
+{
+
+  /* USER CODE BEGIN IWDG_Init 0 */
+
+  /* USER CODE END IWDG_Init 0 */
+
+  /* USER CODE BEGIN IWDG_Init 1 */
+
+  /* USER CODE END IWDG_Init 1 */
+  hiwdg.Instance = IWDG;
+  hiwdg.Init.Prescaler = IWDG_PRESCALER_32;
+  hiwdg.Init.Window = 4095;
+  hiwdg.Init.Reload = 999;
+  if (HAL_IWDG_Init(&hiwdg) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN IWDG_Init 2 */
+
+  /* USER CODE END IWDG_Init 2 */
 
 }
 
@@ -358,10 +380,16 @@ void Error_Handler(void)
 {
   /* USER CODE BEGIN Error_Handler_Debug */
   /* User can add his own implementation to report the HAL error return state */
+  /* Leave a marker so the next boot prints "(after Error_Handler)" (D-030). */
+  hub_app_note_fatal(HUB_FATAL_ERROR_HANDLER);
   /* Send the last buffered printf lines before stopping (up to 50 ms).
-   * Safe everywhere: console_flush() returns at once if the console is not
-   * started yet, inside an interrupt, or with interrupts already off. */
+   * Safe everywhere: printf/console_flush() do nothing harmful if the
+   * console is not started yet, inside an interrupt, or with interrupts off. */
+  printf("FATAL: Error_Handler - watchdog reset in about 1 s\n");
   console_flush(50);
+  /* Stop here. Nothing feeds the watchdog any more, so it resets the Hub in
+   * about 1 s (D-030). To inspect a failure, set a debugger breakpoint on
+   * Error_Handler: while halted the watchdog is paused. */
   __disable_irq();
   while (1)
   {
